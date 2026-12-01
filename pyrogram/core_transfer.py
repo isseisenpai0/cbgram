@@ -16,6 +16,7 @@ import inspect
 import logging
 import math
 import os
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 from typing import Callable, Optional, Union
@@ -139,10 +140,36 @@ def _raise_core_error(e: "cbcrypto.CoreError", rpc_type) -> None:
     raise OSError(f"{kind}: {message}") from None
 
 
+_transfer_executor: Optional[ThreadPoolExecutor] = None
+_transfer_executor_lock = threading.Lock()
+
+
+def _get_transfer_executor() -> ThreadPoolExecutor:
+    """Return a shared, bounded executor for blocking Rust transfers so concurrency scales beyond CPU+4."""
+    global _transfer_executor
+    if _transfer_executor is not None:
+        return _transfer_executor
+    with _transfer_executor_lock:
+        if _transfer_executor is None:
+            try:
+                workers = int(os.environ.get("CBGRAM_TRANSFER_WORKERS", "64"))
+            except (TypeError, ValueError):
+                workers = 64
+            workers = max(8, min(256, workers))
+            _transfer_executor = ThreadPoolExecutor(
+                max_workers=workers,
+                thread_name_prefix="cbtransfer",
+            )
+    return _transfer_executor
+
+
 async def _run_engine(progress: _Progress, fn: Callable, rpc_type):
     """Run a blocking engine call in a worker thread; an asyncio cancel stops it cleanly."""
     loop = asyncio.get_running_loop()
-    fut = loop.run_in_executor(None, functools.partial(fn, progress=progress.tick))
+    fut = loop.run_in_executor(
+        _get_transfer_executor(),
+        functools.partial(fn, progress=progress.tick),
+    )
     try:
         return await asyncio.shield(fut)
     except asyncio.CancelledError:
@@ -214,7 +241,7 @@ UPLOAD_SUSTAIN_MIBS = 32.0  # what a bot can send continuously without FloodWait
 TARGET_FLOOR_MIBS = 20.0   # a flood never cuts the rate below this
 BAND_GROWTH = 1.1    # ramp inside the band: +10% per quarter second, so a limit is met gently, not overshot
 UPLOAD_READ_TIMEOUT = 15.0  # a part that is not answered within this is requeued on a fresh connection (was 60 s of frozen speed)
-DL_BURST_MIB = 0.0      # DOWNLOAD fast-start bank, same idea as UPLOAD_BURST_MIB
+DL_BURST_MIB = 8.0      # DOWNLOAD fast-start bank so initial segments don't stall on cold ramp
 DL_SUSTAIN_MIBS = 16.0   # DOWNLOAD steady rate the pacer starts from and then learns up/down (like UPLOAD_SUSTAIN_MIBS)
 DL_READ_TIMEOUT = 15.0   # a chunk not answered in this long is requeued on a fresh connection (was 60 s of frozen speed)
 DL_TARGET_START_MIBS = 16.0  # DOWNLOAD only: start rate (uploads keep TARGET_START_MIBS)
@@ -731,7 +758,7 @@ async def stream_download(client, file_id, file_size: int, path: Optional[str], 
                 progress=tick,
                 stream=ctl,
             )
-            fut = loop.run_in_executor(None, call)
+            fut = loop.run_in_executor(_get_transfer_executor(), call)
             try:
                 await asyncio.shield(fut)
                 return True
